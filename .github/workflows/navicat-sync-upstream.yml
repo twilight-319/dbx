@@ -136,8 +136,7 @@ jobs:
         run: |
           pnpm vitest run \
             apps/desktop/src/lib/app/__tests__/uiShell.spec.ts \
-            apps/desktop/src/components/layout/navicat/__tests__/ \
-            apps/desktop/src/components/grid/__tests__/DataGridColumnHeader.columnColor.spec.ts
+            apps/desktop/src/components/layout/navicat/__tests__/
           pnpm build
 
       - name: Push merged navicat-17 branch

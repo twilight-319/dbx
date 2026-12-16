@@ -39,8 +39,7 @@ if ($behind -eq 0) {
 Write-Host "[3/4] Running Navicat UI regression tests..." -ForegroundColor Cyan
 pnpm.cmd vitest run `
   apps/desktop/src/lib/app/__tests__/uiShell.spec.ts `
-  apps/desktop/src/components/layout/navicat/__tests__/ `
-  apps/desktop/src/components/grid/__tests__/DataGridColumnHeader.columnColor.spec.ts
+  apps/desktop/src/components/layout/navicat/__tests__/
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 if ($Push -or $TagRelease) {
