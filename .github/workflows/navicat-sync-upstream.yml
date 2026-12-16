@@ -1,0 +1,155 @@
+name: Navicat Fork - Sync Upstream
+
+on:
+  schedule:
+    # Every Monday at 02:00 UTC (10:00 UTC+8)
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+    inputs:
+      upstream_repo:
+        description: "Upstream repository (owner/repo)"
+        default: "t8y2/dbx"
+        required: true
+        type: string
+      upstream_branch:
+        description: "Upstream branch to merge from"
+        default: "main"
+        required: true
+        type: string
+      trigger_release:
+        description: "Trigger a Windows release build automatically if upstream had new commits"
+        default: false
+        required: false
+        type: boolean
+
+permissions:
+  contents: write
+  issues: write
+  actions: write
+
+concurrency:
+  group: navicat-sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync-upstream:
+    name: Merge upstream into navicat-17
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout navicat-17 branch
+        uses: actions/checkout@v4
+        with:
+          ref: navicat-17
+          fetch-depth: 0
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream repository
+        env:
+          UPSTREAM_REPO: ${{ inputs.upstream_repo || 't8y2/dbx' }}
+          UPSTREAM_BRANCH: ${{ inputs.upstream_branch || 'main' }}
+        run: |
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" 2>/dev/null || \
+            git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch upstream "${UPSTREAM_BRANCH}" --tags
+
+      - name: Check for new upstream commits
+        id: check
+        env:
+          UPSTREAM_BRANCH: ${{ inputs.upstream_branch || 'main' }}
+        run: |
+          BEHIND_COUNT="$(git rev-list --count "HEAD..upstream/${UPSTREAM_BRANCH}")"
+          UPSTREAM_SHA="$(git rev-parse --short "upstream/${UPSTREAM_BRANCH}")"
+          echo "behind=${BEHIND_COUNT}" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
+          echo "navicat-17 is behind upstream/${UPSTREAM_BRANCH} by ${BEHIND_COUNT} commits (latest: ${UPSTREAM_SHA})."
+
+      - name: Attempt clean merge from upstream
+        id: merge
+        if: steps.check.outputs.behind != '0'
+        env:
+          UPSTREAM_REPO: ${{ inputs.upstream_repo || 't8y2/dbx' }}
+          UPSTREAM_BRANCH: ${{ inputs.upstream_branch || 'main' }}
+        run: |
+          if git merge --no-edit "upstream/${UPSTREAM_BRANCH}"; then
+            echo "status=merged" >> "$GITHUB_OUTPUT"
+            echo "Cleanly merged upstream/${UPSTREAM_BRANCH}."
+          else
+            CONFLICTS="$(git diff --name-only --diff-filter=U | tr '\n' ' ')"
+            echo "conflicts=${CONFLICTS}" >> "$GITHUB_OUTPUT"
+            echo "status=conflict" >> "$GITHUB_OUTPUT"
+            git merge --abort || true
+            echo "::warning::Merge conflicts detected in: ${CONFLICTS}"
+          fi
+
+      - name: Open issue on merge conflict
+        if: steps.merge.outputs.status == 'conflict'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_REPO: ${{ inputs.upstream_repo || 't8y2/dbx' }}
+          UPSTREAM_BRANCH: ${{ inputs.upstream_branch || 'main' }}
+          UPSTREAM_SHA: ${{ steps.check.outputs.upstream_sha }}
+          CONFLICTS: ${{ steps.merge.outputs.conflicts }}
+        run: |
+          TITLE="[Navicat Sync] Upstream merge conflict (${UPSTREAM_SHA})"
+          BODY="$(cat <<EOF
+          Automatic sync from \`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\` (\`${UPSTREAM_SHA}\`) encountered merge conflicts and was safely aborted.
+
+          ### Conflicted files
+          \`${CONFLICTS}\`
+
+          ### Resolve locally
+          \`\`\`powershell
+          git checkout navicat-17
+          git fetch upstream ${UPSTREAM_BRANCH}
+          git merge upstream/${UPSTREAM_BRANCH}
+          # Resolve conflicts, then run tests & push:
+          pnpm.cmd vitest run apps/desktop/src/lib/app/__tests__/uiShell.spec.ts apps/desktop/src/components/layout/navicat/__tests__/
+          git push origin navicat-17
+          \`\`\`
+          EOF
+          )"
+          gh issue create --repo "${GITHUB_REPOSITORY}" --title "${TITLE}" --body "${BODY}" || true
+          exit 1
+
+      - name: Setup Node.js
+        if: steps.merge.outputs.status == 'merged'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        if: steps.merge.outputs.status == 'merged'
+        uses: pnpm/action-setup@v4
+
+      - name: Install frontend dependencies
+        if: steps.merge.outputs.status == 'merged'
+        run: pnpm install --frozen-lockfile || pnpm install
+
+      - name: Run Navicat regression tests and frontend build
+        if: steps.merge.outputs.status == 'merged'
+        env:
+          NODE_OPTIONS: "--max-old-space-size=8192"
+        run: |
+          pnpm vitest run \
+            apps/desktop/src/lib/app/__tests__/uiShell.spec.ts \
+            apps/desktop/src/components/layout/navicat/__tests__/ \
+            apps/desktop/src/components/grid/__tests__/DataGridColumnHeader.columnColor.spec.ts
+          pnpm build
+
+      - name: Push merged navicat-17 branch
+        if: steps.merge.outputs.status == 'merged'
+        run: git push origin navicat-17
+
+      - name: Trigger Navicat release workflow
+        if: steps.merge.outputs.status == 'merged' && inputs.trigger_release == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run navicat-release.yml \
+            --repo "${GITHUB_REPOSITORY}" \
+            --ref navicat-17 \
+            -f build_macos=false

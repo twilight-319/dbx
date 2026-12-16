@@ -1,0 +1,261 @@
+name: Navicat Fork - Build Desktop Release
+
+on:
+  push:
+    tags:
+      - "v*-navicat*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag (leave empty to auto-generate e.g. v0.6.81-navicat.20261216.1)"
+        required: false
+        default: ""
+        type: string
+      build_macos:
+        description: "Also build macOS Apple Silicon (.dmg) installer"
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: "Mark GitHub Release as prerelease"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: navicat-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Resolve version & verify Navicat UI tests
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      app_version: ${{ steps.meta.outputs.app_version }}
+      base_version: ${{ steps.meta.outputs.base_version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag and version
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          BASE_VERSION="$(node -p "require('./package.json').version.split('-')[0]")"
+          if [ -n "${INPUT_TAG}" ]; then
+            TAG="${INPUT_TAG}"
+          elif [ "${REF_TYPE}" = "tag" ]; then
+            TAG="${REF_NAME}"
+          else
+            DATE_STAMP="$(date -u +%Y%m%d)"
+            TAG="v${BASE_VERSION}-navicat.${DATE_STAMP}.${RUN_NUMBER}"
+          fi
+          APP_VERSION="${TAG#v}"
+          echo "base_version=${BASE_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release_tag=${TAG}, app_version=${APP_VERSION}, base_version=${BASE_VERSION}"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile || pnpm install
+
+      - name: Run Navicat UI regression suite
+        run: |
+          pnpm vitest run \
+            apps/desktop/src/lib/app/__tests__/uiShell.spec.ts \
+            apps/desktop/src/components/layout/navicat/__tests__/ \
+            apps/desktop/src/components/grid/__tests__/DataGridColumnHeader.columnColor.spec.ts
+
+  build-windows:
+    name: Build Windows x64 installer (Navicat 17)
+    needs: preflight
+    runs-on: windows-2022
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: -C link-arg=/STACK:8388608
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      NODE_OPTIONS: "--max-old-space-size=8192"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile || pnpm install
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./ -> target"
+          cache-targets: false
+          cache-on-failure: true
+
+      - name: Generate fork-specific Tauri config override
+        id: fork-config
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ needs.preflight.outputs.app_version }}
+          UPDATER_PUBKEY: ${{ vars.NAVICAT_UPDATER_PUBKEY }}
+          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          REPO: ${{ github.repository }}
+        run: |
+          $updaterEnabled = ($env:HAS_SIGNING_KEY -eq 'true') -and (-not [string]::IsNullOrWhiteSpace($env:UPDATER_PUBKEY))
+          $override = [ordered]@{
+            version = $env:APP_VERSION
+            bundle = [ordered]@{
+              createUpdaterArtifacts = $updaterEnabled
+            }
+            plugins = [ordered]@{
+              updater = [ordered]@{
+                endpoints = @(
+                  "https://github.com/$($env:REPO)/releases/latest/download/latest.json"
+                )
+              }
+            }
+          }
+          if ($updaterEnabled) {
+            $override.plugins.updater.pubkey = $env:UPDATER_PUBKEY.Trim()
+            Write-Host "In-app auto-updater signing ENABLED for $($env:REPO)."
+          } else {
+            Write-Host "In-app auto-updater signing disabled (no TAURI_SIGNING_PRIVATE_KEY / NAVICAT_UPDATER_PUBKEY configured). Building standalone NSIS installer."
+          }
+          $json = $override | ConvertTo-Json -Depth 8
+          [System.IO.File]::WriteAllText(
+            (Join-Path $PWD "src-tauri\tauri.navicat-fork.conf.json"),
+            $json,
+            (New-Object System.Text.UTF8Encoding($false))
+          )
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "updater_enabled=$updaterEnabled"
+
+      - name: Build Windows NSIS installer with Tauri
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ needs.preflight.outputs.release_tag }}
+          releaseName: "DBX Navicat 17 (${{ needs.preflight.outputs.release_tag }})"
+          releaseBody: |
+            DBX desktop build with the **Navicat 17** frontend shell & theme (100% pure frontend, switchable back to native DBX in Settings or Status Bar).
+
+            - Upstream base version: `v${{ needs.preflight.outputs.base_version }}`
+            - Auto-updater signing: `${{ steps.fork-config.outputs.updater_enabled }}`
+          releaseDraft: false
+          prerelease: ${{ inputs.prerelease || false }}
+          args: --target x86_64-pc-windows-msvc --bundles nsis --config src-tauri/tauri.navicat-fork.conf.json
+
+      - name: Verify Windows executable stack reserve
+        shell: pwsh
+        run: |
+          if (Test-Path "./.github/scripts/assert-windows-stack-reserve.ps1") {
+            ./.github/scripts/assert-windows-stack-reserve.ps1 -BinaryPath "target/x86_64-pc-windows-msvc/release/dbx.exe"
+          }
+
+  build-macos:
+    name: Build macOS arm64 installer (Navicat 17)
+    needs: preflight
+    if: inputs.build_macos == true
+    runs-on: macos-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      NODE_OPTIONS: "--max-old-space-size=8192"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile || pnpm install
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./ -> target"
+          cache-targets: false
+          cache-on-failure: true
+
+      - name: Generate fork-specific Tauri config override
+        shell: bash
+        env:
+          APP_VERSION: ${{ needs.preflight.outputs.app_version }}
+          UPDATER_PUBKEY: ${{ vars.NAVICAT_UPDATER_PUBKEY }}
+          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          REPO: ${{ github.repository }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const enabled = process.env.HAS_SIGNING_KEY === "true" && Boolean((process.env.UPDATER_PUBKEY || "").trim());
+            const cfg = {
+              version: process.env.APP_VERSION,
+              bundle: { createUpdaterArtifacts: enabled },
+              plugins: {
+                updater: {
+                  endpoints: [`https://github.com/${process.env.REPO}/releases/latest/download/latest.json`],
+                  ...(enabled ? { pubkey: process.env.UPDATER_PUBKEY.trim() } : {})
+                }
+              }
+            };
+            fs.writeFileSync("src-tauri/tauri.navicat-fork.conf.json", JSON.stringify(cfg, null, 2) + "\n");
+          '
+
+      - name: Build macOS installer with Tauri
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ needs.preflight.outputs.release_tag }}
+          releaseName: "DBX Navicat 17 (${{ needs.preflight.outputs.release_tag }})"
+          releaseDraft: false
+          prerelease: ${{ inputs.prerelease || false }}
+          assetNamePattern: "DBX_[version]_arm64[setup][ext]"
+          args: --target aarch64-apple-darwin --config src-tauri/tauri.navicat-fork.conf.json
