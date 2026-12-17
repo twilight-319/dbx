@@ -120,6 +120,34 @@ jobs:
           cache-targets: false
           cache-on-failure: true
 
+      - name: Rebind updater endpoints to fork repository (prevent official overwrite)
+        shell: pwsh
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          $forkLatest = "https://github.com/$($env:REPO)/releases/latest/download/latest.json"
+          $forkDownloadPrefix = "https://github.com/$($env:REPO)/releases/download/"
+
+          $updateRsPath = Join-Path $PWD "src-tauri\src\commands\update.rs"
+          if (Test-Path $updateRsPath) {
+            $rs = [System.IO.File]::ReadAllText($updateRsPath)
+            $rs = $rs.Replace("https://dl.dbxio.com/releases/stable/latest.json", $forkLatest)
+            $rs = $rs.Replace("https://github.com/t8y2/dbx/releases/latest/download/latest.json", $forkLatest)
+            $rs = $rs.Replace("https://dl.dbxio.com/releases/beta/latest.json", $forkLatest)
+            $rs = $rs.Replace("https://cnb.cool/dbxio.com/dbx/-/releases/download/", $forkDownloadPrefix)
+            $rs = $rs.Replace("https://github.com/t8y2/dbx/releases/download/", $forkDownloadPrefix)
+            [System.IO.File]::WriteAllText($updateRsPath, $rs, (New-Object System.Text.UTF8Encoding($false)))
+            Write-Host "Rebound src-tauri/src/commands/update.rs updater endpoints to $($env:REPO)."
+          }
+
+          $updaterTsPath = Join-Path $PWD "apps\desktop\src\composables\useAppUpdater.ts"
+          if (Test-Path $updaterTsPath) {
+            $ts = [System.IO.File]::ReadAllText($updaterTsPath)
+            $ts = $ts.Replace("https://github.com/t8y2/dbx/releases", "https://github.com/$($env:REPO)/releases")
+            [System.IO.File]::WriteAllText($updaterTsPath, $ts, (New-Object System.Text.UTF8Encoding($false)))
+            Write-Host "Rebound useAppUpdater.ts release URLs to $($env:REPO)."
+          }
+
       - name: Generate fork-specific Tauri config override
         id: fork-config
         shell: pwsh
@@ -220,6 +248,34 @@ jobs:
           workspaces: "./ -> target"
           cache-targets: false
           cache-on-failure: true
+
+      - name: Rebind updater endpoints to fork repository (prevent official overwrite)
+        shell: bash
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const repo = process.env.REPO;
+            const latest = `https://github.com/${repo}/releases/latest/download/latest.json`;
+            const dlPrefix = `https://github.com/${repo}/releases/download/`;
+            const rsPath = "src-tauri/src/commands/update.rs";
+            if (fs.existsSync(rsPath)) {
+              let rs = fs.readFileSync(rsPath, "utf8");
+              rs = rs.replaceAll("https://dl.dbxio.com/releases/stable/latest.json", latest);
+              rs = rs.replaceAll("https://github.com/t8y2/dbx/releases/latest/download/latest.json", latest);
+              rs = rs.replaceAll("https://dl.dbxio.com/releases/beta/latest.json", latest);
+              rs = rs.replaceAll("https://cnb.cool/dbxio.com/dbx/-/releases/download/", dlPrefix);
+              rs = rs.replaceAll("https://github.com/t8y2/dbx/releases/download/", dlPrefix);
+              fs.writeFileSync(rsPath, rs);
+            }
+            const tsPath = "apps/desktop/src/composables/useAppUpdater.ts";
+            if (fs.existsSync(tsPath)) {
+              let ts = fs.readFileSync(tsPath, "utf8");
+              ts = ts.replaceAll("https://github.com/t8y2/dbx/releases", `https://github.com/${repo}/releases`);
+              fs.writeFileSync(tsPath, ts);
+            }
+          '
 
       - name: Generate fork-specific Tauri config override
         shell: bash
